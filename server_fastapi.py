@@ -1,6 +1,5 @@
 """
 API server for TTS
-TODO: server_editor.pyと統合する?
 """
 
 import argparse
@@ -40,16 +39,31 @@ from style_bert_vits2.nlp.japanese.user_dict import update_dict
 from style_bert_vits2.tts_model import TTSModel, TTSModelHolder
 from style_bert_vits2.utils import torch_device_to_onnx_providers
 
+os.environ.setdefault("PYTHONIOENCODING", "utf-8")
+try:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+try:
+    logger.remove()
+    logger.add(
+        sys.stdout,
+        level="INFO",
+        enqueue=True,
+        backtrace=False,
+        diagnose=False,
+        colorize=False,
+        encoding="utf-8",
+    )
+except Exception:
+    pass
 
 config = get_config()
 ln = config.server_config.language
 
-
-# pyopenjtalk_worker を起動
-## pyopenjtalk_worker は TCP ソケットサーバーのため、ここで起動する
 pyopenjtalk.initialize_worker()
-
-# dict_data/ 以下の辞書データを pyopenjtalk に適用
 update_dict()
 
 
@@ -78,9 +92,12 @@ def load_models(model_holder: TTSModelHolder):
             style_vec_path=model_holder.root_dir / model_name / "style_vectors.npy",
             device=model_holder.device,
         )
-        # 起動時に全てのモデルを読み込むのは時間がかかりメモリを食うのでやめる
-        # model.load()
         loaded_models.append(model)
+
+
+def _preview(s: str, n: int = 200) -> str:
+    s = (s or "").replace("\n", " ")
+    return (s[:n] + "…") if len(s) > n else s
 
 
 if __name__ == "__main__":
@@ -97,19 +114,15 @@ if __name__ == "__main__":
     else:
         device = "cuda" if torch.cuda.is_available() else "cpu"
 
-    # 事前に BERT モデル/トークナイザーをロードしておく
-    ## ここでロードしなくても必要になった際に自動ロードされるが、時間がかかるため事前にロードしておいた方が体験が良い
-    ## 英語や中国語で音声合成するユースケースは限られていることから、VRAM 節約のため日本語の BERT モデル/トークナイザーのみロードする
     bert_models.load_model(
-    Languages.JP,
-    pretrained_model_name_or_path="ku-nlp/deberta-v2-large-japanese-char-wwm",
-    device_map=device,
+        Languages.JP,
+        pretrained_model_name_or_path="ku-nlp/deberta-v2-large-japanese-char-wwm",
+        device_map=device,
     )
     bert_models.load_tokenizer(
         Languages.JP,
         pretrained_model_name_or_path="ku-nlp/deberta-v2-large-japanese-char-wwm",
     )
-    # VRAM 節約のため、既定では ONNX 版 BERT モデル/トークナイザーは事前ロードしない
     if args.preload_onnx_bert:
         onnx_bert_models.load_model(
             Languages.JP, onnx_providers=torch_device_to_onnx_providers(device)
@@ -147,8 +160,6 @@ if __name__ == "__main__":
             allow_methods=["*"],
             allow_headers=["*"],
         )
-    # app.logger = logger
-    # ↑効いていなさそう。loggerをどうやって上書きするかはよく分からなかった。
 
     @app.api_route("/voice", methods=["GET", "POST"], response_class=AudioResponse)
     async def voice(
@@ -203,21 +214,23 @@ if __name__ == "__main__":
             None, description="スタイルを音声ファイルで行う"
         ),
     ):
-        """Infer text to speech(テキストから感情付き音声を生成する)"""
         logger.info(
-            f"{request.client.host}:{request.client.port}/voice  { unquote(str(request.query_params) )}"
+            f"{request.client.host}:{request.client.port}/voice  " +
+            "&".join(
+                [
+                    f"text={_preview(unquote(v))}" if k == "text" else f"{k}={v}"
+                    for k, v in request.query_params.items()
+                ]
+            )
         )
         if request.method == "GET":
             logger.warning(
                 "The GET method is not recommended for this endpoint due to various restrictions. Please use the POST method."
             )
-        if model_id >= len(
-            model_holder.model_names
-        ):  # /models/refresh があるためQuery(le)で表現不可
+        if model_id >= len(model_holder.model_names):
             raise_validation_error(f"model_id={model_id} not found", "model_id")
 
         if model_name:
-            # load_models() の 処理内容が i の正当性を担保していることに注意
             model_ids = [
                 i
                 for i, x in enumerate(model_holder.models_info)
@@ -227,7 +240,6 @@ if __name__ == "__main__":
                 raise_validation_error(
                     f"model_name={model_name} not found", "model_name"
                 )
-            # 今の実装ではディレクトリ名が重複することは無いはずだが...
             if len(model_ids) > 1:
                 raise_validation_error(
                     f"model_name={model_name} is ambiguous", "model_name"
@@ -279,8 +291,6 @@ if __name__ == "__main__":
 
     @app.get("/models/info")
     def get_loaded_models_info():
-        """ロードされたモデル情報の取得"""
-
         result: dict[str, dict[str, Any]] = dict()
         for model_id, model in enumerate(loaded_models):
             result[str(model_id)] = {
@@ -295,14 +305,12 @@ if __name__ == "__main__":
 
     @app.post("/models/refresh")
     def refresh():
-        """モデルをパスに追加/削除した際などに読み込ませる"""
         model_holder.refresh()
         load_models(model_holder)
         return get_loaded_models_info()
 
     @app.get("/status")
     def get_status():
-        """実行環境のステータスを取得"""
         cpu_percent = psutil.cpu_percent(interval=1)
         memory_info = psutil.virtual_memory()
         memory_total = memory_info.total
@@ -340,7 +348,6 @@ if __name__ == "__main__":
     def get_audio(
         request: Request, path: str = Query(..., description="local wav path")
     ):
-        """wavデータを取得する"""
         logger.info(
             f"{request.client.host}:{request.client.port}/tools/get_audio  { unquote(str(request.query_params) )}"
         )
